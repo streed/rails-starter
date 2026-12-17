@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    name: Generate an app and audit it
+    runs-on: ubuntu-latest
+    env:
+      # A POSIX locale on purpose: the template must stay ASCII-only to load here.
+      LANG: C
+      LC_ALL: C
+      PGUSER: postgres
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: rails-starter
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+
+      - name: Template is ASCII-only and parses
+        run: |
+          ruby -c rails-starter/template.rb
+          ruby -e 'abort "template.rb contains non-ASCII characters" unless File.binread(ARGV[0]).force_encoding("BINARY").ascii_only?' rails-starter/template.rb
+
+      - name: Install Rails
+        run: gem install rails --no-document
+
+      - name: Generate app from template
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.com"
+          git config --global init.defaultBranch main
+          rails new sample -d postgresql --skip-solid --skip-test --css=tailwind \
+            -m rails-starter/template.rb -- --skip
+
+      - name: Database was created and seeded
+        working-directory: sample
+        run: |
+          bin/rails runner 'abort "expected seeded users" unless User.where(admin: true).exists?'
+
+      - name: Known-vulnerable gems (bundler-audit)
+        working-directory: sample
+        run: bin/bundler-audit
+
+      - name: Static analysis (Brakeman)
+        working-directory: sample
+        run: bin/brakeman --no-pager
+
+      - name: Lint (RuboCop)
+        working-directory: sample
+        run: bin/rubocop
+
+      - name: Specs
+        working-directory: sample
+        run: |
+          RAILS_ENV=test bin/rails db:prepare
+          bundle exec rspec
+
+      - name: Production boots and seeds no default credentials
+        working-directory: sample
+        env:
+          RAILS_ENV: production
+          APP_HOST: sample.test
+          SECRET_KEY_BASE: ci-only-not-a-real-secret-ci-only-not-a-real-secret
+          DATABASE_URL: postgres://postgres@localhost:5432/sample_ci_production
+        run: |
+          bin/rails db:create db:migrate db:seed
+          bin/rails runner 'abort "production seeded a user without SEED_ADMIN_*" if User.exists?'

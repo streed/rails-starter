@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 #
-# rails-starter — Rails application template
+# rails-starter - Rails application template
 #
 # Usage:
 #   rails new myapp \
@@ -23,7 +23,7 @@ def assert_minimum_rails_version
 end
 
 def assert_postgresql
-  return if IO.read("config/database.yml") =~ /postgresql/
+  return if File.read("config/database.yml").include?("postgresql")
 
   raise "This template requires PostgreSQL. Re-run with: rails new myapp -d postgresql"
 end
@@ -32,20 +32,27 @@ assert_minimum_rails_version
 assert_postgresql
 
 # ---------------------------------------------------------------------------
-# Interactive prompts — collect real values up front so generated files are
+# Interactive prompts - collect real values up front so generated files are
 # populated correctly on first run. Pass --skip to accept all defaults.
 # ---------------------------------------------------------------------------
 
 def prompt(label, default:, secret: false)
   return default if options[:skip]
 
-  answer = ask("#{label} [#{secret ? '****' : default}]:")
+  # Secrets are read without echo so they do not end up in terminal
+  # scrollback, screen recordings, or CI logs.
+  answer = secret ? ask("#{label} [hidden]:", echo: false) : ask("#{label} [#{default}]:")
+  say "" if secret
   answer.to_s.strip.empty? ? default : answer.strip
 end
 
-def yes_no(label, default: true)
-  return default if options[:skip]
-  yes?("#{label} (#{default ? 'Y/n' : 'y/N'}):") || (default && !no?("#{label} (Y/n):"))
+# Append config to the END of an environment file. Rails' own `environment`
+# helper injects at the top of the block, where the stock settings further
+# down the file silently override it.
+def append_to_environment(env, code)
+  path = "config/environments/#{env}.rb"
+  body = code.lines.map { |line| line.strip.empty? ? "\n" : "  #{line}" }.join
+  gsub_file path, /^end\s*\z/, "\n#{body}end\n"
 end
 
 say "\n== rails-starter configuration ==", :green
@@ -60,7 +67,9 @@ CONFIG = {
   sentry_dsn:      prompt("Sentry DSN (leave blank to skip)",            default: "",            secret: true)
 }.freeze
 
-# Seed user defaults — edit db/seeds.rb after generation if you want to change these.
+# Seed user defaults. These are well-known credentials, so db/seeds.rb only
+# ever creates them in development and test. Production seeds require
+# SEED_ADMIN_EMAIL / SEED_ADMIN_PASSWORD to be supplied explicitly.
 SEED_ADMIN_EMAIL    = "admin@example.com"
 SEED_ADMIN_PASSWORD = "password"
 SEED_USER_EMAIL     = "user@example.com"
@@ -76,6 +85,16 @@ say "\nConfiguration captured. Generating app...\n", :green
 gsub_file "Gemfile", /^gem ["']solid_queue["'].*\n/, ""
 gsub_file "Gemfile", /^gem ["']solid_cache["'].*\n/, ""
 gsub_file "Gemfile", /^gem ["']solid_cable["'].*\n/, ""
+
+# `rails new` pins image_processing to "~> 1.2", which resolves to a release
+# with two critical code-execution advisories (GHSA-jm85-wxjw-3vv5,
+# GHSA-v99p-m5vm-fqqc). Both are fixed in 2.0.3.
+gsub_file "Gemfile", /^(#\s*)?gem ["']image_processing["'].*$/, 'gem "image_processing", ">= 2.0.3"'
+# image_processing 2.x no longer pulls in ruby-vips, which Active Storage's
+# default variant processor needs. `require: false` keeps it lazy, as it was
+# when it came in transitively: libvips is then only needed once a variant is
+# actually generated, not to boot the app.
+gem "ruby-vips", "~> 2.3", require: false
 
 # Auth & Authorization
 gem "devise"
@@ -99,7 +118,7 @@ gem "pagy"
 gem "oj"
 gem "alba"
 
-# dry-rb ecosystem — service objects, value objects, validation
+# dry-rb ecosystem - service objects, value objects, validation
 gem "dry-monads"
 gem "dry-validation"
 gem "dry-struct"
@@ -142,7 +161,7 @@ file ".env.development", <<~ENV
   RESEND_API_KEY=#{CONFIG[:resend_api_key]}
   SENTRY_DSN=#{CONFIG[:sentry_dsn]}
 
-  # Stripe — fill these in once your product is set up in the Stripe dashboard
+  # Stripe - fill these in once your product is set up in the Stripe dashboard
   STRIPE_PUBLISHABLE_KEY=
   STRIPE_SECRET_KEY=
   STRIPE_WEBHOOK_SECRET=
@@ -156,12 +175,13 @@ file ".env.test", <<~ENV
   STRIPE_SECRET_KEY=sk_test_dummy
 ENV
 
-# .env.production.example — committed reference for deployment, real values
+# .env.production.example - committed reference for deployment, real values
 # go in your secrets manager.
 file ".env.production.example", <<~ENV
   DATABASE_URL=postgres://...
   REDIS_URL=redis://...
   APP_HOST=#{CONFIG[:app_host_prod]}
+  ALLOWED_HOSTS=
   CORS_ORIGINS=#{CONFIG[:cors_origins]}
   MAIL_FROM=#{CONFIG[:mail_from]}
   RESEND_API_KEY=
@@ -169,15 +189,20 @@ file ".env.production.example", <<~ENV
   STRIPE_SECRET_KEY=
   STRIPE_WEBHOOK_SECRET=
   SENTRY_DSN=
+  # Only needed if you run db:seed in production (creates the first admin):
+  SEED_ADMIN_EMAIL=
+  SEED_ADMIN_PASSWORD=
 ENV
 
 append_to_file ".gitignore", <<~IGNORE
 
-  # dotenv
+  # dotenv: real env files stay out of git (Rails already ignores /.env*),
+  # but the production example is a committed reference with no secrets in it.
   .env
   .env.*.local
   .env.development
   .env.test
+  !/.env.production.example
 IGNORE
 
 # ---------------------------------------------------------------------------
@@ -198,24 +223,35 @@ after_bundle do
   generate "devise:install"
   generate "devise", "User"
 
-  # Sane Devise defaults — confirmable, lockable, trackable
+  # Sane Devise defaults - confirmable, lockable, trackable
   inject_into_file "app/models/user.rb",
     "         :confirmable, :lockable, :trackable,\n",
     after: "devise :database_authenticatable, :registerable,\n"
 
+  # Harden the Devise initializer.
+  devise_initializer = "config/initializers/devise.rb"
+  # Devise mail was sent from the placeholder address, ignoring MAIL_FROM.
+  gsub_file devise_initializer, /^  config\.mailer_sender = .*$/,
+            '  config.mailer_sender = ENV.fetch("MAIL_FROM", "no-reply@example.com")'
+  # Paranoid mode: do not reveal whether an email is registered through the
+  # password reset, confirmation, and unlock forms.
+  gsub_file devise_initializer, /^  # config\.paranoid = true$/, "  config.paranoid = true"
+  gsub_file devise_initializer, /^  config\.password_length = 6\.\.128$/, "  config.password_length = 8..128"
+  # Lockable: make the lockout policy explicit instead of relying on defaults.
+  gsub_file devise_initializer, /^  # config\.lock_strategy = :failed_attempts$/, "  config.lock_strategy = :failed_attempts"
+  gsub_file devise_initializer, /^  # config\.unlock_strategy = :both$/, "  config.unlock_strategy = :both"
+  gsub_file devise_initializer, /^  # config\.maximum_attempts = 20$/, "  config.maximum_attempts = 10"
+  gsub_file devise_initializer, /^  # config\.unlock_in = 1\.hour$/, "  config.unlock_in = 1.hour"
+
   # Migration tweaks for confirmable/lockable/trackable
   migration = Dir["db/migrate/*_devise_create_users.rb"].first
   if migration
-    inject_into_file migration, after: "## Trackable\n" do
-      <<~RUBY
-        t.integer  :sign_in_count, default: 0, null: false
-        t.datetime :current_sign_in_at
-        t.datetime :last_sign_in_at
-        t.string   :current_sign_in_ip
-        t.string   :last_sign_in_ip
-
-      RUBY
-    end
+    gsub_file migration, "# t.integer  :sign_in_count, default: 0, null: false",
+                          "t.integer  :sign_in_count, default: 0, null: false"
+    gsub_file migration, "# t.datetime :current_sign_in_at", "t.datetime :current_sign_in_at"
+    gsub_file migration, "# t.datetime :last_sign_in_at",    "t.datetime :last_sign_in_at"
+    gsub_file migration, "# t.string   :current_sign_in_ip", "t.string   :current_sign_in_ip"
+    gsub_file migration, "# t.string   :last_sign_in_ip",    "t.string   :last_sign_in_ip"
     gsub_file migration, "# t.string   :confirmation_token", "t.string   :confirmation_token"
     gsub_file migration, "# t.datetime :confirmed_at",       "t.datetime :confirmed_at"
     gsub_file migration, "# t.datetime :confirmation_sent_at", "t.datetime :confirmation_sent_at"
@@ -258,13 +294,7 @@ after_bundle do
     Sidekiq.configure_server do |config|
       config.redis = { url: ENV.fetch("REDIS_URL", "redis://localhost:6379/0") }
       config.concurrency = Integer(ENV.fetch("SIDEKIQ_CONCURRENCY", 5))
-
-      config.on(:startup) do
-        schedule_file = Rails.root.join("config", "schedule.yml")
-        if File.exist?(schedule_file)
-          Sidekiq::Cron::Job.load_from_hash(YAML.load_file(schedule_file))
-        end
-      end
+      # sidekiq-cron loads config/schedule.yml by itself on startup.
     end
 
     Sidekiq.configure_client do |config|
@@ -291,7 +321,7 @@ after_bundle do
     #        STRIPE_WEBHOOK_SECRET=whsec_...      # from your webhook endpoint
     #   4. Restart the server.
     #
-    # Until those are set, Stripe API calls will raise — that's intentional;
+    # Until those are set, Stripe API calls will raise - that's intentional;
     # it surfaces missing config loudly instead of silently no-op'ing.
 
     Stripe.api_key = ENV["STRIPE_SECRET_KEY"] if ENV["STRIPE_SECRET_KEY"].present?
@@ -317,38 +347,75 @@ after_bundle do
   create_file "config/initializers/oj.rb", "Oj.optimize_rails\n"
 
   create_file "config/initializers/cors.rb", <<~RUBY
-    Rails.application.config.middleware.insert_before 0, Rack::Cors do
-      allow do
-        origins ENV.fetch("CORS_ORIGINS", "*").split(",").map(&:strip)
+    # Cross-origin access to /api/* is limited to the origins in CORS_ORIGINS
+    # (comma-separated). When it is unset, development and test allow any
+    # origin; every other environment allows none.
+    cors_origins = ENV.fetch("CORS_ORIGINS", "").split(",").map(&:strip).reject(&:empty?)
+    cors_origins = [ "*" ] if cors_origins.empty? && Rails.env.local?
 
-        resource "/api/*",
-          headers: :any,
-          methods: %i[get post put patch delete options head],
-          max_age: 600
+    unless cors_origins.empty?
+      Rails.application.config.middleware.insert_before 0, Rack::Cors do
+        allow do
+          origins(*cors_origins)
+
+          resource "/api/*",
+            headers: :any,
+            methods: %i[get post put patch delete options head],
+            max_age: 600
+        end
       end
     end
   RUBY
 
   create_file "config/initializers/rack_attack.rb", <<~RUBY
     class Rack::Attack
+      # Counters live in Redis so limits hold across every Puma worker and
+      # host. Rails.cache is the default store, but it is a no-op in
+      # development and per-process memory unless a shared store is set up.
+      Rack::Attack.cache.store = ActiveSupport::Cache::RedisCacheStore.new(
+        url: ENV.fetch("REDIS_URL", "redis://localhost:6379/0"),
+        namespace: "rack_attack"
+      )
+      Rack::Attack.enabled = !Rails.env.test?
+
+      # Devise also answers on "/users/sign_in.json", "/users/sign_in/" and
+      # mixed-case variants. Normalize before matching so those spellings
+      # cannot be used to sidestep a throttle.
+      def self.normalized_path(req)
+        req.path.downcase.sub(/\\.[a-z0-9_]+\\z/, "").chomp("/")
+      end
+
+      def self.submitted_email(req)
+        user = req.params["user"]
+        email = user["email"] if user.is_a?(Hash)
+        email.to_s.downcase.strip.presence
+      end
+
       throttle("req/ip", limit: 300, period: 5.minutes) { |req| req.ip }
 
       throttle("logins/ip", limit: 5, period: 20.seconds) do |req|
-        req.ip if req.path == "/users/sign_in" && req.post?
+        req.ip if req.post? && normalized_path(req) == "/users/sign_in"
       end
 
       throttle("logins/email", limit: 5, period: 20.seconds) do |req|
-        if req.path == "/users/sign_in" && req.post?
-          req.params.dig("user", "email")&.downcase&.strip
-        end
+        submitted_email(req) if req.post? && normalized_path(req) == "/users/sign_in"
       end
 
       throttle("signups/ip", limit: 5, period: 1.hour) do |req|
-        req.ip if req.path == "/users" && req.post?
+        req.ip if req.post? && normalized_path(req) == "/users"
       end
 
-      throttle("password_resets/ip", limit: 5, period: 1.hour) do |req|
-        req.ip if req.path == "/users/password" && req.post?
+      # Endpoints that send email: password reset, confirmation, unlock.
+      # Limited per IP and per target address so they cannot be used to
+      # flood someone's inbox.
+      EMAIL_PATHS = %w[/users/password /users/confirmation /users/unlock].freeze
+
+      throttle("account_emails/ip", limit: 5, period: 1.hour) do |req|
+        req.ip if req.post? && EMAIL_PATHS.include?(normalized_path(req))
+      end
+
+      throttle("account_emails/email", limit: 3, period: 1.hour) do |req|
+        submitted_email(req) if req.post? && EMAIL_PATHS.include?(normalized_path(req))
       end
     end
 
@@ -361,7 +428,7 @@ after_bundle do
     Sentry.init do |config|
       config.dsn = ENV["SENTRY_DSN"]
       config.enabled_environments = %w[production]
-      config.breadcrumbs_logger = [:active_support_logger, :http_logger]
+      config.breadcrumbs_logger = %i[active_support_logger http_logger]
       config.traces_sample_rate = ENV.fetch("SENTRY_TRACES_SAMPLE_RATE", "0.1").to_f
       config.send_default_pii = false
     end
@@ -392,21 +459,48 @@ after_bundle do
     "  default from: ENV.fetch(\"MAIL_FROM\", \"no-reply@example.com\")\n"
 
   # Development: letter_opener (opens emails in your browser)
-  application <<~RUBY, env: "development"
+  append_to_environment "development", <<~RUBY
+    # rails-starter: mail
     config.action_mailer.delivery_method = :letter_opener
     config.action_mailer.perform_deliveries = true
     config.action_mailer.raise_delivery_errors = true
-    config.action_mailer.default_url_options = { host: "localhost", port: 3000 }
+    config.action_mailer.default_url_options = { host: ENV.fetch("APP_HOST", "localhost:3000") }
   RUBY
 
   # Test: stay on the standard :test delivery method (no extra config needed)
 
-  # Production: Resend
-  application <<~RUBY, env: "production"
+  # Production: Resend, plus transport and host hardening.
+  production_env = "config/environments/production.rb"
+  # Rails ships these commented out. With Devise session cookies in play we
+  # want HTTPS redirects, HSTS, and Secure cookies on from the first deploy.
+  gsub_file production_env, /^  # config\.assume_ssl = true$/, "  config.assume_ssl = true"
+  gsub_file production_env, /^  # config\.force_ssl = true$/, "  config.force_ssl = true"
+  gsub_file production_env, /^  # (config\.ssl_options = \{ redirect: \{ exclude: .*)$/, '  \1'
+  # The stock placeholder would otherwise win and put example.com in every
+  # confirmation / password reset link.
+  gsub_file production_env, /^  config\.action_mailer\.default_url_options = \{ host: "example\.com" \}\n/, ""
+
+  append_to_environment "production", <<~RUBY
+    # rails-starter: mail
     config.action_mailer.delivery_method = :resend
     config.action_mailer.perform_deliveries = true
     config.action_mailer.raise_delivery_errors = true
     config.action_mailer.default_url_options = { host: ENV.fetch("APP_HOST") }
+
+    # rails-starter: shared cache in Redis instead of per-process memory.
+    config.cache_store = :redis_cache_store, { url: ENV.fetch("REDIS_URL", "redis://localhost:6379/0") }
+
+    # rails-starter: only answer for our own hostnames (blocks Host header
+    # attacks and DNS rebinding). ALLOWED_HOSTS is a comma-separated list and
+    # defaults to APP_HOST. The health check is exempt so probes by IP work.
+    # SECRET_KEY_BASE_DUMMY is set during the Docker asset build, where no
+    # runtime environment is available.
+    unless ENV["SECRET_KEY_BASE_DUMMY"]
+      ENV.fetch("ALLOWED_HOSTS") { ENV.fetch("APP_HOST") }.split(",").each do |host|
+        config.hosts << host.strip.sub(/:\\d+\\z/, "")
+      end
+    end
+    config.host_authorization = { exclude: ->(request) { request.path == "/up" } }
   RUBY
 
   # -------------------------------------------------------------------------
@@ -418,6 +512,9 @@ after_bundle do
     #   cron: "*/5 * * * *"
     #   class: "MyJob"
     #   description: "What it does"
+    #
+    # The file must parse to a hash, so keep the empty hash until you add a job.
+    {}
   YAML
 
   # -------------------------------------------------------------------------
@@ -465,7 +562,7 @@ after_bundle do
   RUBY
 
   # -------------------------------------------------------------------------
-  # Procfile.dev — add sidekiq
+  # Procfile.dev - add sidekiq
   # -------------------------------------------------------------------------
   if File.exist?("Procfile.dev")
     append_to_file "Procfile.dev", "worker: bundle exec sidekiq\n"
@@ -498,7 +595,7 @@ after_bundle do
   end
 
   # -------------------------------------------------------------------------
-  # CLAUDE.md — guidance for the agent working in this codebase
+  # CLAUDE.md - guidance for the agent working in this codebase
   # -------------------------------------------------------------------------
   template "CLAUDE.md.tt", "CLAUDE.md" if File.exist?(File.expand_path("CLAUDE.md.tt", __dir__))
   create_file "CLAUDE.md", claude_md_contents unless File.exist?("CLAUDE.md")
@@ -523,10 +620,10 @@ after_bundle do
     <h1>Welcome to <%= Rails.application.class.module_parent_name %></h1>
     <% if user_signed_in? %>
       <p>Signed in as <%= current_user.email %>.</p>
-      <%= link_to "Dashboard", dashboard_path %> ·
+      <%= link_to "Dashboard", dashboard_path %> |
       <%= button_to "Sign out", destroy_user_session_path, method: :delete %>
     <% else %>
-      <%= link_to "Sign in", new_user_session_path %> ·
+      <%= link_to "Sign in", new_user_session_path %> |
       <%= link_to "Sign up", new_user_registration_path %>
     <% end %>
   ERB
@@ -547,8 +644,11 @@ after_bundle do
         ActiveRecord::Base.connection.execute("SELECT 1")
         REDIS_POOL.with { |r| r.ping }
         render json: { status: "ok", time: Time.current.iso8601 }
-      rescue => e
-        render json: { status: "error", error: e.message }, status: 503
+      rescue StandardError => e
+        # This endpoint is public. Driver errors carry hostnames, ports, and
+        # usernames, so they go to the log and never into the response.
+        Rails.logger.error("[health] \#{e.class}: \#{e.message}")
+        render json: { status: "error" }, status: :service_unavailable
       end
     end
   RUBY
@@ -559,41 +659,65 @@ after_bundle do
 
   route 'root to: "pages#home"'
   route 'get "dashboard", to: "pages#dashboard"'
-  route 'get "up", to: "health#show"'
+  # Replace the stock liveness route so /up has exactly one definition.
+  gsub_file "config/routes.rb", /^\s*get "up" => "rails\/health#show".*\n/, ""
+  route 'get "up", to: "health#show", as: :health_check'
 
   # -------------------------------------------------------------------------
   # Seed users + sample data
   # -------------------------------------------------------------------------
   create_file "db/seeds.rb", <<~RUBY, force: true
     # Idempotent seeds. Safe to run multiple times.
-    # Credentials below were captured during `rails new` from template prompts.
+    #
+    # Development and test get well-known demo accounts. Any other environment
+    # gets exactly one admin, and only when SEED_ADMIN_EMAIL and
+    # SEED_ADMIN_PASSWORD are provided. The demo credentials are never created
+    # outside development and test.
 
-    require "faker"
-
-    def upsert_user!(email:, password:, name:, admin: false)
+    # Creates the user if missing. Existing users keep their password, so
+    # re-running seeds never resets a credential someone has since changed.
+    def seed_user!(email:, password:, name:, admin: false)
       user = User.find_or_initialize_by(email: email)
-      user.password = password
-      user.password_confirmation = password
-      user.name = name
+      if user.new_record?
+        user.password = password
+        user.password_confirmation = password
+        user.confirmed_at = Time.current if user.respond_to?(:confirmed_at)
+      end
+      user.name ||= name
       user.admin = admin
-      user.confirmed_at ||= Time.current if user.respond_to?(:confirmed_at)
       user.save!
       puts "  seeded \#{user.admin? ? 'admin' : 'user '} \#{user.email}"
       user
     end
 
     puts "Seeding users..."
-    upsert_user!(email: #{SEED_ADMIN_EMAIL.inspect}, password: #{SEED_ADMIN_PASSWORD.inspect}, name: "Admin User", admin: true)
-    upsert_user!(email: #{SEED_USER_EMAIL.inspect},  password: #{SEED_USER_PASSWORD.inspect}, name: "Regular User")
 
-    if Rails.env.development?
-      5.times do
-        upsert_user!(
-          email: Faker::Internet.unique.email,
-          password: "password",
-          name: Faker::Name.name
-        )
+    if Rails.env.local?
+      seed_user!(email: #{SEED_ADMIN_EMAIL.inspect}, password: #{SEED_ADMIN_PASSWORD.inspect}, name: "Admin User", admin: true)
+      seed_user!(email: #{SEED_USER_EMAIL.inspect}, password: #{SEED_USER_PASSWORD.inspect}, name: "Regular User")
+
+      if Rails.env.development?
+        require "faker"
+
+        demo_domain = "demo.example.com"
+        missing = 5 - User.where("email LIKE ?", "%@\#{demo_domain}").count
+        missing.times do
+          seed_user!(
+            email: "\#{Faker::Internet.unique.username(separators: %w[.])}@\#{demo_domain}",
+            password: #{SEED_USER_PASSWORD.inspect},
+            name: Faker::Name.name
+          )
+        end
       end
+    elsif ENV["SEED_ADMIN_EMAIL"].present? && ENV["SEED_ADMIN_PASSWORD"].present?
+      seed_user!(
+        email: ENV.fetch("SEED_ADMIN_EMAIL"),
+        password: ENV.fetch("SEED_ADMIN_PASSWORD"),
+        name: "Admin",
+        admin: true
+      )
+    else
+      puts "  skipped: set SEED_ADMIN_EMAIL and SEED_ADMIN_PASSWORD to create the first admin"
     end
 
     puts "Done. Total users: \#{User.count}"
@@ -602,7 +726,7 @@ after_bundle do
   # -------------------------------------------------------------------------
   # Factories
   # -------------------------------------------------------------------------
-  create_file "spec/factories/users.rb", <<~RUBY
+  create_file "spec/factories/users.rb", <<~RUBY, force: true
     FactoryBot.define do
       factory :user do
         sequence(:email) { |n| "user\#{n}@example.com" }
@@ -624,7 +748,7 @@ after_bundle do
   RUBY
 
   # -------------------------------------------------------------------------
-  # bin/setup — one-shot bootstrap for new contributors
+  # bin/setup - one-shot bootstrap for new contributors
   # -------------------------------------------------------------------------
   create_file "bin/dev-setup", <<~BASH, force: true
     #!/usr/bin/env bash
@@ -642,9 +766,11 @@ after_bundle do
   # -------------------------------------------------------------------------
   # DB setup + initial commit
   # -------------------------------------------------------------------------
-  rails_command "db:create"
-  rails_command "db:migrate"
-  rails_command "db:seed"
+  # Bring generated code in line with the app's RuboCop config so the CI lint
+  # job that ships with Rails passes on the first push.
+  run "bin/rubocop -a > /dev/null 2>&1" if File.exist?("bin/rubocop")
+
+  db_ready = run("bin/rails db:create db:migrate db:seed")
 
   git add: "."
   git commit: %Q{ -m "Initial commit from rails-starter template" }
@@ -652,8 +778,13 @@ after_bundle do
   say "\n========================================================", :green
   say " #{app_name} is ready.", :green
   say "========================================================", :green
-  say " Seeded admin: #{SEED_ADMIN_EMAIL} / #{SEED_ADMIN_PASSWORD}"
-  say " Seeded user:  #{SEED_USER_EMAIL} / #{SEED_USER_PASSWORD}"
+  if db_ready
+    say " Seeded admin: #{SEED_ADMIN_EMAIL} / #{SEED_ADMIN_PASSWORD}  (development only)"
+    say " Seeded user:  #{SEED_USER_EMAIL} / #{SEED_USER_PASSWORD}  (development only)"
+  else
+    say " Database setup FAILED (see the errors above).", :red
+    say " Check that PostgreSQL is running and reachable, then run: bin/dev-setup", :red
+  end
   say ""
   say " Next steps:"
   say "   cd #{app_name}"
@@ -675,7 +806,7 @@ def claude_md_contents
     ## Stack
 
     - Ruby on Rails 8+, PostgreSQL, Redis
-    - **Sidekiq** for background jobs (NOT Solid Queue — it has been removed)
+    - **Sidekiq** for background jobs (NOT Solid Queue - it has been removed)
     - **Devise** for authentication (confirmable, lockable, trackable enabled)
     - **Pundit** for authorization
     - **Stripe** for payments
@@ -687,7 +818,7 @@ def claude_md_contents
     - **Email**: Resend in production, letter_opener in development, `:test` in test
       - Default `from:` set in `ApplicationMailer` via `MAIL_FROM` env var
       - Mailers extend `ApplicationMailer` and use Rails' standard ActionMailer API.
-        Do not call `Resend.send_email` directly — go through ActionMailer so
+        Do not call `Resend.send_email` directly - go through ActionMailer so
         previews, tests, and the `:test` delivery method work uniformly.
 
     ## Architectural rules
@@ -698,7 +829,7 @@ def claude_md_contents
     `ApplicationService`. A service:
 
     - Has a single public entrypoint: `call` (invoke via `MyService.call(...)`)
-    - Returns a `Dry::Monads::Result` — `Success(value)` or `Failure(reason)`
+    - Returns a `Dry::Monads::Result` - `Success(value)` or `Failure(reason)`
     - Never raises for expected failure modes; reserve exceptions for bugs
     - Is named for what it does: `CreateSubscription`, `ImportCsv`, `ChargeCustomer`
 
@@ -797,19 +928,19 @@ def claude_md_contents
     - RSpec, not Minitest
     - One spec file per service; cover Success and Failure branches explicitly
     - Use FactoryBot factories, not fixtures
-    - Stub external HTTP (Stripe, etc.) — never hit the network in tests
+    - Stub external HTTP (Stripe, etc.) - never hit the network in tests
     - Integration specs go in `spec/requests/`, not `spec/features/`
 
     ## Things NOT to do
 
-    - Do not reintroduce Solid Queue / Solid Cache / Solid Cable — Sidekiq + Redis
+    - Do not reintroduce Solid Queue / Solid Cache / Solid Cable - Sidekiq + Redis
       is the chosen stack
     - Do not add `rescue => e` blocks that swallow errors. If you can't handle it,
       let it raise to Sentry
     - Do not put business logic in controllers, models, or jobs
-    - Do not return raw hashes from services — return monadic Results wrapping
+    - Do not return raw hashes from services - return monadic Results wrapping
       typed values
-    - Do not use `OpenStruct` — use `Dry::Struct`
+    - Do not use `OpenStruct` - use `Dry::Struct`
     - Do not skip validation contracts for "simple" endpoints; they grow
     - Do not bypass Pundit authorization with `skip_authorization` unless the
       action is genuinely public, and document why
@@ -834,18 +965,35 @@ def claude_md_contents
 
     ## Seeded users (development)
 
-    - `admin@example.com` / `password` — admin (can access `/sidekiq`)
-    - `user@example.com`  / `password` — regular user
+    - `admin@example.com` / `password` - admin (can access `/sidekiq`)
+    - `user@example.com`  / `password` - regular user
     - Plus 5 random Faker users in development
 
-    Seeds are idempotent — re-running `db:seed` is safe.
+    Seeds are idempotent - re-running `db:seed` is safe. These demo accounts
+    exist only in development and test. In any other environment `db:seed`
+    creates a single admin from `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD`, and
+    does nothing when those are unset. Never add fixed credentials to seeds
+    that run in production.
+
+    ## Security defaults (do not weaken)
+
+    - Production forces HTTPS (`force_ssl`) and only answers for `APP_HOST` /
+      `ALLOWED_HOSTS`
+    - CORS for `/api/*` is an explicit allow-list from `CORS_ORIGINS`; no
+      wildcard outside development and test
+    - Rack::Attack throttles sign-in, sign-up, and every Devise endpoint that
+      sends email, with counters in Redis
+    - Devise runs in paranoid mode, so responses never reveal whether an email
+      is registered
+    - `/up` is public: never put exception messages or config values in its
+      response
 
     ## Routes provided out of the box
 
-    - `/`            — public home page
-    - `/dashboard`   — authenticated landing page
-    - `/up`          — health check (DB + Redis ping), returns JSON
-    - `/sidekiq`     — Sidekiq web UI, gated on `current_user.admin?`
+    - `/`            - public home page
+    - `/dashboard`   - authenticated landing page
+    - `/up`          - health check (DB + Redis ping), returns JSON
+    - `/sidekiq`     - Sidekiq web UI, gated on `current_user.admin?`
     - Devise routes (`/users/sign_in`, `/users/sign_up`, etc.)
   MD
 end
