@@ -91,8 +91,10 @@ gsub_file "Gemfile", /^gem ["']solid_cable["'].*\n/, ""
 # GHSA-v99p-m5vm-fqqc). Both are fixed in 2.0.3.
 gsub_file "Gemfile", /^(#\s*)?gem ["']image_processing["'].*$/, 'gem "image_processing", ">= 2.0.3"'
 # image_processing 2.x no longer pulls in ruby-vips, which Active Storage's
-# default variant processor needs.
-gem "ruby-vips", "~> 2.3"
+# default variant processor needs. `require: false` keeps it lazy, as it was
+# when it came in transitively: libvips is then only needed once a variant is
+# actually generated, not to boot the app.
+gem "ruby-vips", "~> 2.3", require: false
 
 # Auth & Authorization
 gem "devise"
